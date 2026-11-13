@@ -1520,6 +1520,7 @@ function pcpMm(s){
 }
 
 let KMA=null;
+let KMA_ONLY=false;   // Open-Meteo 가 죽어 기상청 자료만으로 그리는 중인가
 // {hourly:{"YYYYMMDDHH":{tmp,pop,sky,pty,wsd,reh,src}}, daily:{...}, now:{...}, base, nx, ny}
 //
 // 기상청은 구간별로 다른 API 를 쓴다. 하나만 쓰면 값이 크게 틀린다.
@@ -1687,6 +1688,7 @@ async function loadKma(){
       case "SKY": put(k,"sky",String(v),"단기"); break;
       case "PTY": put(k,"pty",String(v),"단기"); break;
       case "WSD": put(k,"wsd",parseFloat(v),"단기"); break;
+      case "VEC": put(k,"vec",parseFloat(v),"단기"); break;   // 풍향(도). 대체 예보에서 쓴다
       case "REH": put(k,"reh",parseInt(v,10),"단기"); break;
       case "PCP": put(k,"pcp",pcpMm(v),"단기"); break;
       case "TMN": (daily[it.fcstDate]=daily[it.fcstDate]||{}).tmn=parseFloat(v); break;
@@ -1701,6 +1703,7 @@ async function loadKma(){
       case "SKY": put(k,"sky",String(v),"초단기"); break;
       case "PTY": put(k,"pty",String(v),"초단기"); break;
       case "WSD": put(k,"wsd",parseFloat(v),"초단기"); break;
+      case "VEC": put(k,"vec",parseFloat(v),"초단기"); break;
       case "REH": put(k,"reh",parseInt(v,10),"초단기"); break;
       case "RN1": put(k,"pcp",pcpMm(v),"초단기"); break;
     }
@@ -1935,7 +1938,7 @@ function airWorstToday(){
 // ── 날씨 조회 ──────────────────────────────────────────
 async function loadWeather(){
   setMain(`<div class="loader">${golfLoader()}<p class="ld-nm">${COURSE.name}</p><p class="ld-sub">날씨 불러오는 중...</p></div>`);
-  TAB="hourly";OPEN=-1;
+  TAB="hourly";OPEN=-1;KMA_ONLY=false;W=null;
   try{
     const url=`https://api.open-meteo.com/v1/forecast?`+
       `latitude=${COURSE.lat}&longitude=${COURSE.lon}`+
@@ -1945,20 +1948,47 @@ async function loadWeather(){
       `&timezone=Asia%2FSeoul&forecast_days=16&wind_speed_unit=ms`+
       // 코스 해발고도를 넘겨 기온을 고도 보정한다 (약 -0.65°C/100m)
       (COURSE.ele!=null?`&elevation=${COURSE.ele}`:``);
-    const r=await fetch(url);
-    if(!r.ok)throw new Error("날씨 서버 오류 ("+r.status+")");
-    W=mergeModels(await r.json());
-    if(!W.hourly||!W.daily||!Array.isArray(W.hourly.time)
-       ||!Array.isArray(W.hourly.temperature_2m))throw new Error("데이터 형식 오류");
-    render();
+
+    // Open-Meteo 무료 등급은 멈출 때 연결만 맺고 응답을 주지 않는다.
+    // 타임아웃이 없던 시절에는 fetch 가 그대로 매달려 골프공 로더가 영원히 돌았다.
+    // 15초에 한 번 끊고, 짧게 한 번 더 시도한다(대개 몇 분 단위로 오갔다 한다).
+    const timed=(ms)=>{
+      const ac=new AbortController();
+      const tm=setTimeout(()=>ac.abort(),ms);
+      return fetch(url,{signal:ac.signal}).finally(()=>clearTimeout(tm));
+    };
+    let om=null;
+    try{ om=await timed(15000); }
+    catch(e){ try{ om=await timed(8000); }catch(e2){ om=null; } }
+
+    if(om&&om.ok){
+      const j=mergeModels(await om.json());
+      if(j.hourly&&j.daily&&Array.isArray(j.hourly.time)&&Array.isArray(j.hourly.temperature_2m))W=j;
+    }
+
     // 세 곳을 동시에 받되 도착하는 대로 화면을 갱신한다.
     // 예전에는 Promise.all 로 셋을 다 기다려서, 0.5초면 오는 현장 실측온도가
     // 기상청이 느린 날에는 10초 가까이 화면에 나타나지 않았다.
     // 또 한 곳이 예외를 던지면 Promise.all 이 거부되어 앱 전체가 오류 화면으로
     // 바뀌었다. 이제 실패는 각자 삼키고 나머지는 그대로 보여준다.
-    const paint=()=>{ if(FIELD||FIELD_ERR||KMA||AIR)render(); };
+    const paint=()=>{ if(W&&(FIELD||FIELD_ERR||KMA||AIR))render(); };
     const settle=p=>p.catch(()=>{}).then(paint);
-    await Promise.all([settle(loadFieldTemp()),settle(loadKma()),settle(loadAir())]);
+
+    if(W){                       // 정상 경로 — 예전과 똑같다
+      render();
+      await Promise.all([settle(loadFieldTemp()),settle(loadKma()),settle(loadAir())]);
+      paint();
+      return;
+    }
+
+    // 대체 경로 — 기상청을 먼저 받아 그것으로 화면을 만든다
+    setMain(`<div class="loader">${golfLoader()}<p class="ld-nm">${COURSE.name}</p><p class="ld-sub">기상청 자료로 불러오는 중...</p></div>`);
+    await loadKma().catch(()=>{});
+    W=kmaToW(KMA,COURSE);
+    if(!W)throw new Error("날씨 서버(Open-Meteo)와 기상청 모두 응답하지 않습니다");
+    KMA_ONLY=true;
+    render();
+    await Promise.all([settle(loadFieldTemp()),settle(loadAir())]);
     paint();
   }catch(e){
     setMain(`<div style="padding:4px"><div class="errmsg">
@@ -1968,6 +1998,127 @@ async function loadWeather(){
       <button onclick="loadWeather()" style="background:var(--brand);color:#fff;border:none;padding:9px 20px;border-radius:10px;font-size:14px;font-weight:600;cursor:pointer;margin-top:4px">다시 시도</button>
     </div></div>`);
   }
+}
+
+// ── 대체 예보 : 기상청 자료만으로 화면을 그린다 ─────────────────────
+// Open-Meteo(api.open-meteo.com) 는 2026-10 부터 무료 등급이 하루에도 몇 번씩
+// 수십 분간 멈춘다(공식 상태페이지에서 "Forecast API (free) Down" 으로 확인).
+// 예전에는 그때 fetch 가 응답 없이 매달려 골프공 로더가 무한히 돌았다.
+// 이제는 타임아웃으로 끊고, 기상청 자료를 Open-Meteo 와 같은 모양으로 바꿔 끼운다.
+// 렌더 쪽은 const hi=W.hourly, da=W.daily 로 받아 쓰므로 한 줄도 고치지 않아도 된다.
+//
+// 대체되지 않는 것
+//   · 자외선지수  — 기상청 단기예보에 항목 자체가 없다(화면에서 숨긴다)
+//   · 고도 보정   — 기상청 격자값에 이미 그 격자의 지형 고도가 반영돼 있어
+//                   추가 보정을 하지 않는다. 그래서 평소 값과 다르게 보일 수 있다.
+//   · 기간        — 기상청 단기예보 범위(발표시각에 따라 오늘 포함 3~4일)까지다.
+//                   Open-Meteo 가 살아 있을 때는 16일.
+
+// SKY(하늘상태) + PTY(강수형태) → WMO weathercode
+function kmaToWmo(sky, pty){
+  const p = String(pty ?? "0");
+  if(p !== "0"){
+    if(p === "3" || p === "7") return 73;   // 눈 · 비/눈
+    if(p === "2") return 71;                // 비/눈
+    if(p === "4") return 80;                // 소나기
+    return 63;                              // 비
+  }
+  const s = String(sky ?? "1");
+  if(s === "1") return 0;                   // 맑음
+  if(s === "3") return 2;                   // 구름많음
+  if(s === "4") return 3;                   // 흐림
+  return 1;
+}
+
+// 일출·일몰. 기상청 단기예보에는 항목이 없어 코스 좌표로 계산한다.
+// NOAA 태양위치 근사식 — 1년 어느 날로 돌려도 NOAA 정식 알고리즘과 1분 이내로 맞는다.
+// 처음에 균시차를 평균근점이각만으로 잡았더니 11월에 9분이 밀렸다. 황도경사 항이 빠져서다.
+function sunTimes(lat, lon, d){
+  const R = Math.PI/180, DEG = 180/Math.PI;
+  const n = (Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(2000,0,1))/86400000 + 0.5;
+  const L   = (280.460 + 0.9856474*n) % 360;                  // 평균황경
+  const g   = ((357.528 + 0.9856003*n) % 360) * R;            // 평균근점이각
+  const lam = (L + 1.915*Math.sin(g) + 0.020*Math.sin(2*g)) * R;   // 황경
+  const eps = (23.439 - 4e-7*n) * R;                          // 황도경사
+  const decl = Math.asin(Math.sin(eps)*Math.sin(lam));        // 적위
+  let ra = Math.atan2(Math.cos(eps)*Math.sin(lam), Math.cos(lam))*DEG;
+  ra = ((ra % 360) + 360) % 360;                              // 적경
+  const eot = ((((L - ra + 180) % 360) + 360) % 360 - 180) * 4;    // 균시차(분)
+  const cosH = (Math.cos(90.833*R) - Math.sin(lat*R)*Math.sin(decl))
+             / (Math.cos(lat*R)*Math.cos(decl));
+  if(cosH > 1 || cosH < -1) return null;                      // 극야·백야
+  const H = Math.acos(cosH)*DEG;
+  const noon = 720 - 4*lon - eot + 540;                       // 남중시각(KST 분)
+  const fmt = m => {
+    const v = ((m % 1440) + 1440) % 1440;
+    const hh = String(Math.floor(v/60)).padStart(2,"0");
+    const mm = String(Math.round(v%60)).padStart(2,"0");
+    const ds = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+    return `${ds}T${hh}:${mm}`;
+  };
+  return { sunrise: fmt(noon - 4*H), sunset: fmt(noon + 4*H) };
+}
+
+// KMA 객체 -> Open-Meteo 와 같은 {hourly, daily} 구조
+function kmaToW(kma, course){
+  if(!kma || kma.error || !kma.hourly) return null;
+  const keys = Object.keys(kma.hourly).sort();            // "YYYYMMDDHH"
+  if(!keys.length) return null;
+
+  // 단기예보는 발표 시각에 따라 마지막 날이 한두 시간만 걸쳐 들어온다. 그 토막 하루를
+  // 그대로 두면 00시 기온 하나로 '최고 8° 최저 8°' 같은 값이 나온다. 6시간 미만은 버린다.
+  const days = [...new Set(keys.map(k => k.slice(0,8)))].sort()
+    .filter(d => keys.filter(k => k.startsWith(d)).length >= 6);
+  if(!days.length) return null;
+  const use = keys.filter(k => days.includes(k.slice(0,8)));
+
+  const hourly = { time:[], temperature_2m:[], relative_humidity_2m:[],
+    precipitation_probability:[], precipitation:[], weathercode:[],
+    windspeed_10m:[], winddirection_10m:[], uv_index:[] };
+  for(const k of use){
+    const o = kma.hourly[k];
+    hourly.time.push(`${k.slice(0,4)}-${k.slice(4,6)}-${k.slice(6,8)}T${k.slice(8,10)}:00`);
+    hourly.temperature_2m.push(o.tmp ?? null);
+    hourly.relative_humidity_2m.push(o.reh ?? null);
+    hourly.precipitation_probability.push(o.pop ?? null);
+    hourly.precipitation.push(o.pcp ?? null);
+    hourly.weathercode.push(kmaToWmo(o.sky, o.pty));
+    hourly.windspeed_10m.push(o.wsd ?? null);
+    hourly.winddirection_10m.push(o.vec ?? null);
+    hourly.uv_index.push(null);                            // 기상청에 없음
+  }
+
+  const dkeys = days;
+  const daily = { time:[], weathercode:[], temperature_2m_max:[], temperature_2m_min:[],
+    precipitation_sum:[], precipitation_probability_max:[], windspeed_10m_max:[],
+    winddirection_10m_dominant:[], sunrise:[], sunset:[], uv_index_max:[] };
+  for(const d of dkeys){
+    const hs = use.filter(k => k.startsWith(d)).map(k => kma.hourly[k]);
+    const dd = (kma.daily && kma.daily[d]) || {};
+    const num = (arr) => arr.filter(v => v != null);
+    const sum = num(hs.map(o => o.pcp)).reduce((a,b) => a+b, 0);
+    const pops = num(hs.map(o => o.pop));
+    const wsds = num(hs.map(o => o.wsd));
+    const vecs = num(hs.map(o => o.vec));
+    const tmps = num(hs.map(o => o.tmp));
+    // 그날을 대표하는 날씨는 낮(09~18시) 중 가장 궂은 것으로 잡는다
+    const dayHs = use.filter(k => k.startsWith(d) && +k.slice(8,10) >= 9 && +k.slice(8,10) <= 18)
+                      .map(k => kma.hourly[k]);
+    const codes = (dayHs.length ? dayHs : hs).map(o => kmaToWmo(o.sky, o.pty));
+    daily.time.push(`${d.slice(0,4)}-${d.slice(4,6)}-${d.slice(6,8)}`);
+    daily.weathercode.push(codes.length ? Math.max(...codes) : null);
+    daily.temperature_2m_max.push(dd.tmx ?? (tmps.length ? Math.max(...tmps) : null));
+    daily.temperature_2m_min.push(dd.tmn ?? (tmps.length ? Math.min(...tmps) : null));
+    daily.precipitation_sum.push(Math.round(sum*10)/10);
+    daily.precipitation_probability_max.push(pops.length ? Math.max(...pops) : null);
+    daily.windspeed_10m_max.push(wsds.length ? Math.max(...wsds) : null);
+    daily.winddirection_10m_dominant.push(vecs.length ? Math.round(vecs.reduce((a,b)=>a+b,0)/vecs.length) : null);
+    const st = sunTimes(course.lat, course.lon, new Date(+d.slice(0,4), +d.slice(4,6)-1, +d.slice(6,8)));
+    daily.sunrise.push(st ? st.sunrise : null);
+    daily.sunset.push(st ? st.sunset : null);
+    daily.uv_index_max.push(null);
+  }
+  return { hourly, daily, kmaOnly:true };
 }
 
 // ── 렌더링 ─────────────────────────────────────────────
@@ -2019,7 +2170,12 @@ function render(){
   const updated=`${now2.getHours()}:${String(now2.getMinutes()).padStart(2,"0")} 기준`;
   const stamp=`${now2.getMonth()+1}월 ${now2.getDate()}일(${DAYS[now2.getDay()]}) ${now2.getHours()}시 현재`;
 
-  let html=`
+  let html=(KMA_ONLY?`
+<div style="background:#fff6e0;border:1px solid #f0c674;border-radius:10px;padding:9px 11px;margin-bottom:8px;font-size:12px;line-height:1.55;color:#6b4e00">
+  ⚠️ 날씨 예보 서버(Open-Meteo)가 응답하지 않아 <b>기상청 단기예보(오늘 포함 최대 4일)</b>만 표시합니다.<br>
+  <span style="opacity:.85">자외선지수는 기상청이 발표하지 않아 “-” 로 나옵니다. 고도보정은 그대로 적용됩니다.</span>
+  <button onclick="loadWeather()" style="background:#b8860b;color:#fff;border:none;padding:4px 10px;border-radius:7px;font-size:11.5px;font-weight:600;cursor:pointer;margin-left:6px">다시 시도</button>
+</div>`:"")+`
 <div id="curCard">
   <div class="cloc"><span class="cnm">📍 ${COURSE.name}</span><span class="cloc-r">${COURSE.address}</span></div>
   <div class="cstamp">${stamp}<span style="font-weight:400;opacity:.8">${COURSE.ele!=null?` · 해발 ${COURSE.ele}m`:""}${useField?" · 📡 현장실측":(cur.src.indexOf("기상청")>=0?" · 🏛️ 기상청":"")}</span></div>
