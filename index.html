@@ -1566,13 +1566,20 @@ function midTempAdj(){
 //   getMidTa       지점코드(예: 11D10201 인제) → 일별 최고/최저기온
 //   getMidLandFcst 권역코드(예: 11D10000 강원영서) → 날씨·강수확률(오전/오후)
 // 발표는 06시·18시. 항목 번호 N 은 "발표일 + N일" 을 뜻한다(4~10).
-function midBase(now){
-  const d=new Date(now.getTime());
-  let t;
-  if(d.getHours()>=18)t="1800";
-  else if(d.getHours()>=6)t="0600";
-  else {d.setDate(d.getDate()-1);t="1800";}
-  return {date:ymd(d),time:t,tmFc:ymd(d)+t};
+// 발표 시각 후보를 최신부터 담는다.
+// 기상청 중기예보는 06·18시 발표인데, 그 시각이 지나도 API 에 한참 올라오지
+// 않거나 아예 누락되는 날이 있다 (2026-12-01 은 06시 발표가 10시 40분이 넘도록
+// NO_DATA 였다). 한 번 실패하면 중기예보가 통째로 빠지고, 그러면 일별 예보가
+// 단기예보 범위인 '오늘 포함 4일' 로 쪼그라든다. 직전 발표로 물러나 메운다.
+// 기상청이 '오늘 기준 1일 전' 까지만 조회를 허용하므로 후보는 3개면 충분하다.
+function midBases(now){
+  const out=[], d=new Date(now.getTime());
+  const y=new Date(d.getTime()); y.setDate(y.getDate()-1);
+  const push=(dd,t)=>out.push({date:ymd(dd),time:t,tmFc:ymd(dd)+t});
+  if(d.getHours()>=18){ push(d,"1800"); push(d,"0600"); push(y,"1800"); }
+  else if(d.getHours()>=6){ push(d,"0600"); push(y,"1800"); push(y,"0600"); }
+  else { push(y,"1800"); push(y,"0600"); }
+  return out;
 }
 // 중기 육상예보 권역은 지점코드 접두어로 정해진다 (계층이 아니라 별도 체계)
 function midLandOf(ta){
@@ -1604,16 +1611,10 @@ function midIcon(w){
 }
 async function loadMid(){
   if(!KMA_KEY||!COURSE.midTa)return null;
-  const b=midBase(new Date());
   const land=midLandOf(COURSE.midTa);
-  const ck=`mid_${COURSE.midTa}_${b.tmFc}`;
-  try{
-    const c=JSON.parse(localStorage.getItem(ck)||"null");
-    if(c&&Date.now()-c.t<KMA_TTL)return c.d;
-  }catch(e){}
-  const one=async(op,rid)=>{
+  const one=async(op,rid,tmFc)=>{
     const q=new URLSearchParams({serviceKey:KMA_KEY,pageNo:"1",numOfRows:"10",
-      dataType:"JSON",regId:rid,tmFc:b.tmFc});
+      dataType:"JSON",regId:rid,tmFc});
     const r=await fetch("https://apis.data.go.kr/1360000/MidFcstInfoService/"+op+"?"+q.toString());
     if(!r.ok)throw new Error(op+" HTTP "+r.status);
     const j=await r.json();
@@ -1621,35 +1622,42 @@ async function loadMid(){
     if(!it)throw new Error(j?.response?.header?.resultMsg||op+" 응답 없음");
     return Array.isArray(it)?it[0]:it;
   };
-  try{
-    const [ta,lf]=await Promise.all([
-      one("getMidTa",COURSE.midTa),
-      land?one("getMidLandFcst",land):Promise.resolve(null),
-    ]);
-    const base=new Date(+b.date.slice(0,4),+b.date.slice(4,6)-1,+b.date.slice(6,8));
-    const days={};
-    for(let n=4;n<=10;n++){
-      const d=new Date(base.getTime()); d.setDate(d.getDate()+n);
-      const key=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
-      const tmx=ta?parseFloat(ta["taMax"+n]):null, tmn=ta?parseFloat(ta["taMin"+n]):null;
-      // 8일 이후는 오전/오후 구분 없이 하루 한 값만 발표된다
-      const am=lf?(lf["rnSt"+n+"Am"]??lf["rnSt"+n]):null;
-      const pm=lf?(lf["rnSt"+n+"Pm"]??lf["rnSt"+n]):null;
-      const wfa=lf?(lf["wf"+n+"Am"]??lf["wf"+n]):null;
-      const wfp=lf?(lf["wf"+n+"Pm"]??lf["wf"+n]):null;
-      const pops=[am,pm].filter(v=>v!=null&&v!=="").map(Number);
-      days[key]={
-        tmx:isNaN(tmx)?null:tmx, tmn:isNaN(tmn)?null:tmn,
-        pop:pops.length?Math.max(...pops):null,
-        wf:wfp||wfa||null, mid:true
-      };
-    }
-    const out={days,base:`${b.date.slice(4,6)}/${b.date.slice(6,8)} ${b.time.slice(0,2)}시 발표`,ta:COURSE.midTa,land};
-    try{localStorage.setItem(ck,JSON.stringify({t:Date.now(),d:out}));}catch(e){}
-    return out;
-  }catch(e){
-    return {error:e.message};
+  let lastErr=null;
+  for(const b of midBases(new Date())){
+    const ck=`mid_${COURSE.midTa}_${b.tmFc}`;
+    try{
+      const c=JSON.parse(localStorage.getItem(ck)||"null");
+      if(c&&Date.now()-c.t<KMA_TTL)return c.d;
+    }catch(e){}
+    try{
+      const [ta,lf]=await Promise.all([
+        one("getMidTa",COURSE.midTa,b.tmFc),
+        land?one("getMidLandFcst",land,b.tmFc):Promise.resolve(null),
+      ]);
+      const base=new Date(+b.date.slice(0,4),+b.date.slice(4,6)-1,+b.date.slice(6,8));
+      const days={};
+      for(let n=4;n<=10;n++){
+        const d=new Date(base.getTime()); d.setDate(d.getDate()+n);
+        const key=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+        const tmx=ta?parseFloat(ta["taMax"+n]):null, tmn=ta?parseFloat(ta["taMin"+n]):null;
+        // 8일 이후는 오전/오후 구분 없이 하루 한 값만 발표된다
+        const am=lf?(lf["rnSt"+n+"Am"]??lf["rnSt"+n]):null;
+        const pm=lf?(lf["rnSt"+n+"Pm"]??lf["rnSt"+n]):null;
+        const wfa=lf?(lf["wf"+n+"Am"]??lf["wf"+n]):null;
+        const wfp=lf?(lf["wf"+n+"Pm"]??lf["wf"+n]):null;
+        const pops=[am,pm].filter(v=>v!=null&&v!=="").map(Number);
+        days[key]={
+          tmx:isNaN(tmx)?null:tmx, tmn:isNaN(tmn)?null:tmn,
+          pop:pops.length?Math.max(...pops):null,
+          wf:wfp||wfa||null, mid:true
+        };
+      }
+      const out={days,base:`${b.date.slice(4,6)}/${b.date.slice(6,8)} ${b.time.slice(0,2)}시 발표`,ta:COURSE.midTa,land};
+      try{localStorage.setItem(ck,JSON.stringify({t:Date.now(),d:out}));}catch(e){}
+      return out;
+    }catch(e){ lastErr=e; }   // 이 발표분이 없으면 바로 앞 발표로 물러난다
   }
+  return {error:lastErr?lastErr.message:"중기예보 조회 실패"};
 }
 
 async function loadKma(){
